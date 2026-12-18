@@ -123,10 +123,15 @@ app.post('/api/lead', limit('lead', 8, 3600e3), async (req, res) => {
   const m = s.measurement;
   const useSatellite = m && b.confirmed !== false;
   const quote = useSatellite ? computeQuote(m, answers, cfg) : null;
-  const comparisons = useSatellite && cfg.display?.compareAllMaterials ? quoteAllMaterials(m, answers, cfg) : [];
+  const allOptions = useSatellite ? quoteAllMaterials(m, answers, cfg) : [];   // always kept for the CRM
+  const comparisons = cfg.display?.compareAllMaterials ? allOptions : [];        // what the customer sees
+  const leadId = store.newId();
+  const baseUrl = (process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
 
   const lead = store.addLead({
-    id: store.newId(),
+    id: leadId,
+    estimateUrl: `${baseUrl}/estimate/${leadId}`,
+    options: allOptions.map((o) => ({ materialId: o.materialId, materialName: o.materialName, low: o.low, high: o.high, noTearOff: !!o.noTearOff })),
     createdAt: new Date().toISOString(),
     firstName, lastName, email, phone,
     address: s.address,
@@ -154,6 +159,28 @@ app.post('/api/lead', limit('lead', 8, 3600e3), async (req, res) => {
     testLead: solar.isMock() ? { ...lead, ip: undefined } : undefined,
   });
   crm.sendLead(lead).then((results) => store.updateLead(lead.id, { crm: results })).catch((e) => console.error('[crm]', e));
+});
+
+
+// ---------- private estimate page (link goes into the CRM; the id is an unguessable UUID) ----------
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = (n) => '$' + Number(n || 0).toLocaleString('en-US');
+app.get('/estimate/:id', (req, res) => {
+  const lead = /^[0-9a-f-]{36}$/i.test(req.params.id) && store.readLeads().find((l) => l.id === req.params.id);
+  if (!lead) return res.status(404).type('text').send('Estimate not found.');
+  const a = lead.address || {};
+  const rows = (lead.options?.length ? lead.options : lead.quote ? [lead.quote] : []).map((o) =>
+    `<tr${o.materialId === lead.quote?.materialId ? ' class="sel"' : ''}><td>${esc(o.materialName)}${o.materialId === lead.quote?.materialId ? ' <small>(selected)</small>' : ''}</td><td>${money(o.low)} &ndash; ${money(o.high)}</td></tr>`).join('');
+  const ans = lead.answers || {};
+  res.set('X-Robots-Tag', 'noindex, nofollow').type('html').send(`<!doctype html><meta charset="utf-8"><meta name="robots" content="noindex"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Roof Estimate</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:680px;margin:24px auto;padding:0 16px;color:#222}h1{color:#1e4330;font-size:24px}table{width:100%;border-collapse:collapse;margin:16px 0}td{padding:10px;border-bottom:1px solid #ddd}td:last-child{text-align:right;font-weight:600}tr.sel{background:#eaf3ee}small{color:#555;font-weight:400}.m{color:#555;font-size:14px}</style>
+<h1>Online Roof Estimate</h1>
+<p><b>${esc(lead.firstName)} ${esc(lead.lastName)}</b><br>${esc([a.street, a.city, a.state, a.zip].filter(Boolean).join(', '))}<br><span class="m">${esc(new Date(lead.createdAt).toLocaleString('en-US', { timeZone: 'America/Chicago' }))} (Central)</span></p>
+${lead.quote ? `<table>${rows}</table>` : '<p><b>Needs manual measurement.</b> No satellite estimate was shown.</p>'}
+${lead.roof ? `<p>Roof: ${Number(lead.roof.totalAreaSqFt).toLocaleString()} sq ft, ${esc(lead.roof.facets)} planes, pitch ${esc(lead.roof.predominantPitch)}${lead.quote?.squares ? `, ${esc(lead.quote.squares)} squares incl. waste` : ''}.</p>` : ''}
+<p class="m">Stories: ${esc(ans.stories ?? 'n/a')} | Layers: ${esc(ans.layers ?? 'n/a')} | Skylights: ${esc(ans.skylights ?? 0)} | Chimneys: ${esc(ans.chimneys ?? 0)}<br>Reason: ${esc(ans.reason || 'n/a')} | Timeline: ${esc(ans.timeline || 'n/a')} | Financing interest: ${ans.financing ? 'yes' : 'no'}</p>
+${lead.notes ? `<p class="m">Homeowner notes: ${esc(lead.notes)}</p>` : ''}
+<p class="m">Estimate only, based on satellite measurements. Final price confirmed at a free inspection.</p>`);
 });
 
 // ---------- admin ----------
